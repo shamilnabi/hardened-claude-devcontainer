@@ -5,6 +5,11 @@ A VS Code DevContainer configuration for running [Claude Code](https://claude.ai
 starts a PostgreSQL database with [pgvector](https://github.com/pgvector/pgvector) extension.
 
 
+<p align="center">
+  <img src="docs/banner-light.png" width="600px"/>
+</p>
+
+
 <center>
 
 [Overview](#overview) • [Requirements](#requirements) • [Quick Start](#quick-start) • [Using it as a template](#using-it-as-a-template) • [Limitations](#limitations) • [References](#references)
