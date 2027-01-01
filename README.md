@@ -10,11 +10,11 @@ starts a PostgreSQL database with [pgvector](https://github.com/pgvector/pgvecto
 </p>
 
 
-<center>
+<div align="center">
 
 [Overview](#overview) • [Requirements](#requirements) • [Quick Start](#quick-start) • [Using it as a template](#using-it-as-a-template) • [Limitations](#limitations) • [References](#references)
 
-</center>
+</div>
 
 ---
 
