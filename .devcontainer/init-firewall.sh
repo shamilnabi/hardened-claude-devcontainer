@@ -1,108 +1,116 @@
 #!/bin/bash
-set -euo pipefail  # Exit on error, undefined vars, and pipeline failures
-IFS=$'\n\t'       # Stricter word splitting
+set -euo pipefail
 
-# 1. Extract Docker DNS info BEFORE any flushing
-DOCKER_DNS_RULES=$(iptables-save -t nat | grep "127\.0\.0\.11" || true)
+# Hosts that may be reached on TCP/443 (resolved once, when the script runs).
+ALLOWED_DOMAINS=(
+  "pypi.org"
+  "files.pythonhosted.org"
+  "openrouter.ai"
+  "registry.npmjs.org"
+  "marketplace.visualstudio.com"
+  "vscode.blob.core.windows.net"
+  "vscode.download.prss.microsoft.com"
+  "update.code.visualstudio.com"
+)
 
-# Flush existing rules and delete existing ipsets
-iptables -F
-iptables -X
-iptables -t nat -F
-iptables -t nat -X
-iptables -t mangle -F
-iptables -t mangle -X
-ipset destroy allowed-domains 2>/dev/null || true
+# TCP ports reachable inside the Compose network (postgres, ...). The network
+# also contains the host's bridge gateway, so these ports are reachable on
+# the host too.
+INTERNAL_PORTS=(5432)
 
-# 2. Selectively restore ONLY internal Docker DNS resolution
-if [ -n "$DOCKER_DNS_RULES" ]; then
-    echo "Restoring Docker DNS rules..."
-    iptables -t nat -N DOCKER_OUTPUT 2>/dev/null || true
-    iptables -t nat -N DOCKER_POSTROUTING 2>/dev/null || true
-    echo "$DOCKER_DNS_RULES" | xargs -L 1 iptables -t nat
-else
-    echo "No Docker DNS rules to restore"
-fi
+IPSET=allowed-domains
+IPSET_TMP=allowed-domains.tmp
 
-# First allow DNS and localhost before any restrictions
-# Allow outbound DNS
-iptables -A OUTPUT -p udp --dport 53 -j ACCEPT
-# Allow inbound DNS responses
-iptables -A INPUT -p udp --sport 53 -j ACCEPT
-# Allow outbound SSH
-iptables -A OUTPUT -p tcp --dport 22 -j ACCEPT
-# Allow inbound SSH responses
-iptables -A INPUT -p tcp --sport 22 -m state --state ESTABLISHED -j ACCEPT
-# Allow localhost
-iptables -A INPUT -i lo -j ACCEPT
-iptables -A OUTPUT -o lo -j ACCEPT
-
-# Create ipset with CIDR support
-ipset create allowed-domains hash:net
-
-# Resolve and add other allowed domains
-for domain in \
-    "pypi.org" \
-    "files.pythonhosted.org" \
-    "openrouter.ai" \
-    "registry.npmjs.org" \
-    "marketplace.visualstudio.com" \
-    "vscode.blob.core.windows.net" \
-    "update.code.visualstudio.com"; do
-    echo "Resolving $domain..."
-    ips=$(dig +noall +answer A "$domain" | awk '$4 == "A" {print $5}')
-    if [ -z "$ips" ]; then
-        echo "ERROR: Failed to resolve $domain"
-        exit 1
-    fi
-    
-    while read -r ip; do
-        if [[ ! "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-            echo "ERROR: Invalid IP from DNS for $domain: $ip"
-            exit 1
-        fi
-        echo "Adding $ip for $domain"
-        ipset add allowed-domains "$ip"
-    done < <(echo "$ips")
+for tool in iptables iptables-restore ip6tables-restore ipset dig ip curl timeout; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    echo "ERROR: '${tool}' is missing; the container is NOT firewalled" >&2
+    exit 1
+  }
 done
 
-# Get host IP from default route
-HOST_IP=$(ip route | grep default | cut -d" " -f3)
-if [ -z "$HOST_IP" ]; then
-    echo "ERROR: Failed to detect host IP"
+# 1. Lock down. Replaces the filter tables atomically; a failure here leaves
+#    the previous rules in place.
+ipset create "$IPSET" hash:net -exist
+iptables-restore <<EOF
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT DROP [0:0]
+:INTERNAL - [0:0]
+-A INPUT -i lo -j ACCEPT
+-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A OUTPUT -o lo -j ACCEPT
+-A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A OUTPUT -j INTERNAL
+-A OUTPUT -p tcp --dport 443 -m set --match-set $IPSET dst -j ACCEPT
+-A OUTPUT -j REJECT --reject-with icmp-admin-prohibited
+COMMIT
+EOF
+ip6tables-restore <<EOF
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT DROP [0:0]
+-A INPUT -i lo -j ACCEPT
+-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A OUTPUT -o lo -j ACCEPT
+-A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+COMMIT
+EOF
+echo "Firewall engaged: everything dropped except loopback traffic"
+
+# 2. Fill the allowlist. The new addresses go into a temporary set that is
+#    swapped in atomically; on failure the previous allowlist stays in effect.
+ipset create "$IPSET_TMP" hash:net -exist
+ipset flush "$IPSET_TMP"
+for domain in "${ALLOWED_DOMAINS[@]}"; do
+  echo "Resolving ${domain}..."
+  ips=$(dig +noall +answer +time=3 +tries=3 A "$domain" | awk '$4 == "A" {print $5}' || true)
+  if [ -z "$ips" ]; then
+    echo "ERROR: no IPv4 address found for ${domain}" >&2
     exit 1
+  fi
+  while read -r ip; do
+    if [[ ! "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      echo "ERROR: invalid IPv4 address '${ip}' for ${domain}" >&2
+      exit 1
+    fi
+    ipset add "$IPSET_TMP" "$ip" -exist
+  done <<< "$ips"
+done
+ipset swap "$IPSET_TMP" "$IPSET"
+ipset destroy "$IPSET_TMP"
+
+# 3. Internal network: the listed TCP ports inside the Compose network only.
+dev=$(ip -4 route show default | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+if [ -z "$dev" ]; then
+  echo "ERROR: no IPv4 default route; internal network stays blocked" >&2
+  exit 1
 fi
+subnet=$(ip -4 route show dev "$dev" proto kernel | awk 'NR == 1 { print $1 }')
+if [ -z "$subnet" ]; then
+  echo "ERROR: network of interface ${dev} not found; internal network stays blocked" >&2
+  exit 1
+fi
+ports=$(IFS=,; echo "${INTERNAL_PORTS[*]}")
+iptables -A INTERNAL -d "$subnet" -p tcp -m multiport --dports "$ports" -j ACCEPT
+echo "Network ${subnet} on ${dev}: TCP ${ports} allowed"
 
-HOST_NETWORK=$(echo "$HOST_IP" | sed "s/\.[0-9]*$/.0\/24/")
-echo "Host network detected as: $HOST_NETWORK"
-
-# Set up remaining iptables rules
-iptables -A INPUT -s "$HOST_NETWORK" -j ACCEPT
-iptables -A OUTPUT -d "$HOST_NETWORK" -j ACCEPT
-
-# Set default policies to DROP first
-iptables -P INPUT DROP
-iptables -P FORWARD DROP
-iptables -P OUTPUT DROP
-
-# First allow established connections for already approved traffic
-iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-
-# Then allow only specific outbound traffic to allowed domains
-iptables -A OUTPUT -m set --match-set allowed-domains dst -j ACCEPT
-
-# Explicitly REJECT all other outbound traffic for immediate feedback
-iptables -A OUTPUT -j REJECT --reject-with icmp-admin-prohibited
-
+# 4. Verify. A check that does not behave as expected aborts with an error.
+echo "Verifying firewall..."
+if timeout 3 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then
+  echo "ERROR: reached 1.1.1.1:443 directly; egress is NOT filtered" >&2
+  exit 1
+fi
+if dig +short +time=2 +tries=1 @1.1.1.1 example.com 2>/dev/null | grep -q .; then
+  echo "ERROR: reached external DNS server 1.1.1.1; egress is NOT filtered" >&2
+  exit 1
+fi
+if ! curl -s --connect-timeout 10 --max-time 30 -o /dev/null https://openrouter.ai; then
+  echo "ERROR: openrouter.ai is not reachable through the allowlist" >&2
+  exit 1
+fi
+if dig +short example.com 2>/dev/null | grep -q '^[0-9]'; then
+  echo "WARNING: arbitrary names still resolve through Docker's embedded DNS; DNS tunnelling remains possible" >&2
+fi
 echo "Firewall configuration complete"
-echo "Verifying firewall rules..."
-# Verify
-if curl -s --connect-timeout 5 https://1.1.1.1 >/dev/null; then
-  echo "ERROR: unexpected egress" >&2; exit 1
-fi
-curl -s --connect-timeout 10 https://openrouter.ai >/dev/null \
-  || { echo "ERROR: OpenRouter unreachable" >&2; exit 1; }
-if dig +short +time=2 +tries=1 example.com @127.0.0.11 | grep -q '^[0-9]'; then
-  echo "WARNING: external DNS still works; DNS tunnelling is possible" >&2
-fi

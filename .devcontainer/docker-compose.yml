@@ -15,14 +15,15 @@ services:
     cap_add:
       - NET_ADMIN
       - NET_RAW
+    cap_drop:
+      - NET_BIND_SERVICE
+      - MKNOD
 
   postgres:
-    image: pgvector/pgvector:pg19
+    image: pgvector/pgvector:1.0.0-pg19
     restart: unless-stopped
-    ports:
-      - "5432:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql
       - ./initdb:/docker-entrypoint-initdb.d
     environment:
       POSTGRES_USER: postgres

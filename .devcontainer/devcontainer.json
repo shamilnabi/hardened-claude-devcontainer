@@ -4,6 +4,7 @@
     "service": "devcontainer",
     "workspaceFolder": "/workspace",
     "remoteUser": "vscode",
+    "userEnvProbe": "none",
     "customizations": {
         "vscode": {
             "extensions": [
